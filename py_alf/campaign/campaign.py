@@ -714,9 +714,14 @@ class Campaign:
 
     # --- housekeeping -------------------------------------------------------
 
-    def log_path(self, chain_id: str, stream: str = "out") -> Path | None:
-        """submitit's log of the chain's latest segment; None before its first."""
-        record = Ledger.load(self.ledger_path).chains[chain_id]
+    def log_path(
+        self, chain_id: str, stream: str = "out", ledger: Ledger | None = None
+    ) -> Path | None:
+        """submitit's log of the chain's latest segment; None before its first.
+
+        Pass ``ledger`` when looking up many chains, so it is loaded once.
+        """
+        record = (ledger or Ledger.load(self.ledger_path)).chains[chain_id]
         jobs = _segment_jobs(record)
         if not jobs:
             return None

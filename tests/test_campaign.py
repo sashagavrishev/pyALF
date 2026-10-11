@@ -685,6 +685,13 @@ def test_log_path_is_the_latest_segments_log(tmp_path):
     assert camp.log_path("b") is None
 
 
+def test_log_path_reads_a_given_ledger_instead_of_the_file(tmp_path):
+    camp = _housekeeping_campaign(tmp_path, {"a": ["601_0"]})
+    ledger = Ledger.load(camp.ledger_path)
+    camp.ledger_path.unlink()
+    assert camp.log_path("a", ledger=ledger).name == "601_0_0_log.out"
+
+
 def test_cancel_cancels_each_queued_array_of_the_campaign(tmp_path):
     """Arrays come from the ledger and the job folders; others' jobs are not ours."""
     camp = _housekeeping_campaign(
