@@ -37,3 +37,28 @@ def map_io(fn, items: list) -> list:
     if len(items) < _MIN_FANOUT:
         return [fn(item) for item in items]
     return list(_get_io_pool().map(fn, items))
+
+
+def existing(paths: list[str]) -> set[str]:
+    """The members of *paths* that exist, from one listing per parent directory.
+
+    A campaign's sim_dirs share a few parents, so this replaces one ``stat`` per
+    chain, each a round trip on a networked filesystem, with a handful of reads.
+    """
+    by_parent: dict[str, list[str]] = {}
+    for path in paths:
+        by_parent.setdefault(os.path.dirname(os.path.normpath(path)), []).append(path)
+
+    def _list(parent: str) -> set[str]:
+        try:
+            return set(os.listdir(parent or "."))
+        except OSError:
+            return set()
+
+    listed = map_io(_list, list(by_parent))
+    return {
+        path
+        for names, members in zip(listed, by_parent.values(), strict=True)
+        for path in members
+        if os.path.basename(os.path.normpath(path)) in names
+    }

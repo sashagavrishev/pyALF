@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .._io import map_io
+from .._io import existing, map_io
 from ..alf_source import ALF_source
 from ..bins import read_bin_counts
 from ..cluster_submission import ClusterSubmitter
@@ -27,7 +27,13 @@ from .chain import Chain
 from .ledger import DEFAULT_COUNTING_OBS, Ledger
 from .packing import pack
 from .policy import SegmentPolicy
-from .worker import SegmentPlan, measured_hours_per_bin, run_pack, run_segment
+from .worker import (
+    SegmentPlan,
+    measured_hours_per_bin,
+    measured_hours_per_bin_many,
+    run_pack,
+    run_segment,
+)
 
 # Progress hook for a long scan: ``(n_settled, phase)``.
 ProgressFn = Callable[[int, str], None]
@@ -162,13 +168,19 @@ class Campaign:
 
     # --- estimation ---------------------------------------------------------
 
-    def hours_per_bin_for(self, chain: Chain) -> float:
+    def hours_per_bin_for(
+        self, chain: Chain, measured_by_dir: dict[str, float | None] | None = None
+    ) -> float:
         """Best hours-per-bin estimate for ``chain``.
 
         Measurement from the chain's own history wins; failing that the
-        injected cost model, and only then a flat guess.
+        injected cost model, and only then a flat guess. ``measured_by_dir``
+        holds measurements already read, by sim_dir.
         """
-        measured = measured_hours_per_bin(chain.sim_dir)
+        if measured_by_dir is None:
+            measured = measured_hours_per_bin(chain.sim_dir)
+        else:
+            measured = measured_by_dir.get(str(chain.sim_dir))
         if measured:
             return measured
         if self.cost_model is None:
@@ -213,15 +225,26 @@ class Campaign:
         budget = self.policy.pack_budget(rules)
         solo: dict[str, list[tuple[Chain, int, float]]] = {}
         small: list[tuple[Chain, int, float]] = []
+        runnable_by_key: dict[str, list[tuple[Chain, int]]] = {}
         for key, chains in self.groups().items():
             idle = [c for c in chains if c.chain_id not in active]
-            runnable = self._runnable(idle, known_bins or {})
+            runnable = self._runnable(idle, known_bins or {}, ledger)
             if not runnable:
                 if verbose:
                     print(f"[{key or self.name}] nothing to submit.")
                 continue
+            runnable_by_key[key] = runnable
+        # One batch over the whole grid: chains with no sim_dir yet cost nothing.
+        measured = measured_hours_per_bin_many(
+            [
+                str(c.sim_dir)
+                for runnable in runnable_by_key.values()
+                for c, _ in runnable
+            ]
+        )
+        for key, runnable in runnable_by_key.items():
             for chain, bins in runnable:
-                hpb = self.hours_per_bin_for(chain)
+                hpb = self.hours_per_bin_for(chain, measured)
                 hours = self.policy.chain_hours(self.target_bins - bins, hpb)
                 if hours < budget:
                     small.append((chain, bins, hpb))
@@ -294,6 +317,9 @@ class Campaign:
         """
         if self.submitter.executor != "slurm" or not chains:
             return set()
+        # A chain with no sim_dir has no jobid.txt; skip it without a stat each.
+        present = existing([str(c.sim_dir) for c in chains])
+        chains = [c for c in chains if str(c.sim_dir) in present]
 
         def _read(chain: Chain) -> tuple[str, str | None]:
             try:
@@ -418,19 +444,32 @@ class Campaign:
         ledger.save()
 
     def _runnable(
-        self, chains: list[Chain], known: dict[str, int]
+        self, chains: list[Chain], known: dict[str, int], ledger: Ledger | None = None
     ) -> list[tuple[Chain, int]]:
-        """Chains short of the target, each with the bin count that decided it.
+        """Idle chains short of the target, each with the bin count that decided it.
 
         The count is returned rather than recomputed by the caller: sizing the
         array's budget needs the same number, and re-reading the whole grid to
-        get it would double the launch's filesystem cost.
+        get it would double the launch's filesystem cost. Counts the ledger
+        settles, as :meth:`_resolve_bins` takes them for an idle chain, are not
+        read, and a chain with no sim_dir has 0 bins without opening anything.
         """
-        unread = [c for c in chains if c.chain_id not in known]
+        counts = dict(known)
+        if ledger is not None:
+            for c in chains:
+                if c.chain_id in counts or c.chain_id not in ledger.chains:
+                    continue
+                settled = _settled_bins(ledger.chains[c.chain_id], ledger.target_bins)
+                if settled is not None:
+                    counts[c.chain_id] = settled
+        unread = [c for c in chains if c.chain_id not in counts]
+        present = existing([str(c.sim_dir) for c in unread])
+        on_disk = [c for c in unread if str(c.sim_dir) in present]
         read = read_bin_counts(
-            [os.path.join(c.sim_dir, "data.h5") for c in unread], self.counting_obs
+            [os.path.join(c.sim_dir, "data.h5") for c in on_disk], self.counting_obs
         )
-        counts = {**known, **dict(zip((c.chain_id for c in unread), read, strict=True))}
+        counts.update(dict.fromkeys((c.chain_id for c in unread), 0))
+        counts.update(zip((c.chain_id for c in on_disk), read, strict=True))
         bins = [counts[c.chain_id] for c in chains]
         return [
             (c, b) for c, b in zip(chains, bins, strict=True) if b < self.target_bins
@@ -827,3 +866,15 @@ def _bins_reported_by_worker(record: dict[str, Any]) -> int | None:
         if isinstance(s.get("bins_after"), int)
     ]
     return max(reported) if reported else None
+
+
+def _settled_bins(record: dict[str, Any], target_bins: int) -> int | None:
+    """An idle chain's bin count from the ledger alone, or None if it must be read.
+
+    The same trust :meth:`Campaign._resolve_bins` places in the ledger without
+    ``deep``: a cached count at the target, else what the last worker reported.
+    """
+    cached = record.get("bins")
+    if isinstance(cached, int) and cached >= record.get("target_bins", target_bins):
+        return cached
+    return _bins_reported_by_worker(record)

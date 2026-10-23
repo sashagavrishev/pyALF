@@ -16,6 +16,7 @@ from pathlib import Path
 
 import submitit
 
+from .._io import existing, map_io
 from ..execute import exec_alf_binary
 from .ledger import DEFAULT_COUNTING_OBS, segment_dir
 from .policy import SegmentPolicy
@@ -97,6 +98,14 @@ def measured_hours_per_bin(sim_dir: str | Path) -> float | None:
             if best is None or stamp >= best[0]:
                 best = (stamp, elapsed / gained / 3600)
     return best[1] if best else None
+
+
+def measured_hours_per_bin_many(sim_dirs: list[str]) -> dict[str, float | None]:
+    """:func:`measured_hours_per_bin` by sim_dir, reading only directories that exist."""
+    present = sorted(existing([str(d) for d in sim_dirs]))
+    out: dict[str, float | None] = dict.fromkeys(str(d) for d in sim_dirs)
+    out.update(zip(present, map_io(measured_hours_per_bin, present), strict=True))
+    return out
 
 
 def _job_id() -> str:
