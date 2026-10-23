@@ -102,6 +102,7 @@ class ALF_source:
         self._PARAMS_GENERIC = default_parameters_generic._PARAMS_GENERIC
 
         self.default_parameters = get_default_parameters(parse_ham_mod, self.alf_dir)
+        self._params_names_cache = {}
 
     def commit(self):
         """Git commit ALF was last *built* at, or None if never built.
@@ -138,6 +139,15 @@ class ALF_source:
         """Return list of parameter names for hamiltonian,
         transformed in all uppercase.
         """
+        # Every Simulation asks twice; a campaign builds hundreds of thousands.
+        key = (ham_name, include_generic)
+        if key not in self._params_names_cache:
+            self._params_names_cache[key] = self._params_names(
+                ham_name, include_generic
+            )
+        return list(self._params_names_cache[key])
+
+    def _params_names(self, ham_name, include_generic):
         p_list = []
         for nlist_name, nlist in self.default_parameters[ham_name].items():
             del nlist_name
