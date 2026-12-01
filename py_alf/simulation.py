@@ -532,8 +532,29 @@ def set_param(alf_src, ham_name, sim_dict):
     return params
 
 
+_CONFIGURED_ENV = {}
+
+
 def getenv(config, alf_dir="."):
-    """Get environment variables for compiling ALF."""
+    """Get environment variables for compiling ALF.
+
+    Sourcing configure.sh loads modules and compiles probe programs, so the
+    result is cached per process; the key covers everything that changes it.
+    Each call returns a fresh dict, as callers modify theirs.
+    """
+    alf_dir = os.path.abspath(alf_dir)
+    try:
+        mtime = os.stat(os.path.join(alf_dir, "configure.sh")).st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (config, alf_dir, mtime, frozenset(os.environ.items()))
+    if key not in _CONFIGURED_ENV:
+        _CONFIGURED_ENV[key] = _source_configure(config, alf_dir)
+    return dict(_CONFIGURED_ENV[key])
+
+
+def _source_configure(config, alf_dir):
+    """Source configure.sh in ``alf_dir`` and return the resulting environment."""
     with cd(alf_dir), tempfile.NamedTemporaryFile(mode="r") as f:
         try:
             subprocess.run(
