@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ from ..slurm import (
     job_log,
     job_states,
     queued_arrays,
+    queued_tasks,
 )
 from .chain import Chain
 from .ledger import DEFAULT_COUNTING_OBS, Ledger
@@ -93,6 +95,8 @@ class Campaign:
     # Each array's submitit files go to ``jobs_dir/<array_key>/<array id>/``;
     # None leaves them in the submitter's own ``submit_dir``.
     jobs_dir: Path | None = None
+    # Chain ids the last launch left unsubmitted under its ``max_queued`` cap.
+    deferred: list[str] = field(default_factory=list, init=False, repr=False)
 
     # --- construction -------------------------------------------------------
 
@@ -195,6 +199,8 @@ class Campaign:
         dry_run: bool = False,
         verbose: bool = True,
         known_bins: dict[str, int] | None = None,
+        max_queued: int | None = None,
+        queued: int | None = None,
     ) -> Ledger:
         """Queue the campaign: one SLURM array per group of chains.
 
@@ -203,6 +209,12 @@ class Campaign:
         already complete, or that still have an active job, are left alone -- so
         relaunching a campaign tops up only what needs it. ``known_bins`` holds counts
         already resolved by :meth:`status`, by chain id; other chains are read.
+
+        ``max_queued`` caps the tasks (array elements) the user may hold in SLURM:
+        whole arrays are submitted, long chains then the longest packs first,
+        while ``queued`` (default: counted from ``squeue``) plus the new tasks
+        stays within it. The rest are recorded unsubmitted and listed in
+        :attr:`deferred`; the next launch or :meth:`reconcile` submits them.
         """
         if not self.chains:
             raise SystemExit("Campaign has no chains; check the parameter grid.")
@@ -216,6 +228,9 @@ class Campaign:
             env_name=self.env_name,
         )
         ledger.upsert_chains(self.chains)
+        room = self._queue_room(max_queued, queued)
+        self.deferred = []
+        deferred_tasks = 0
         active = self._active_chain_ids(ledger)
         active |= self._unrecorded_active(
             ledger, [c for c in self.chains if c.chain_id not in active]
@@ -263,6 +278,11 @@ class Campaign:
                 self.policy.segments_needed(self.target_bins - bins, hpb, rules)
                 for _, bins, hpb in plans
             )
+            if len(plans) > room:
+                self.deferred += [chain.chain_id for chain, _, _ in plans]
+                deferred_tasks += len(plans)
+                continue
+            room -= len(plans)
 
             if verbose or dry_run:
                 print(
@@ -280,13 +300,31 @@ class Campaign:
             self._submit_array(key, plans, ceiling, attempts, rules, ledger, verbose)
 
         if small:
-            self._launch_packs(small, segments, rules, ledger, dry_run, verbose)
+            left = self._launch_packs(
+                small, segments, rules, ledger, dry_run, verbose, room
+            )
+            self.deferred += [chain.chain_id for p in left for chain, _, _ in p]
+            deferred_tasks += len(left)
 
+        if self.deferred and (verbose or dry_run):
+            print(
+                f"Deferred by the queue cap of {max_queued:,} tasks: "
+                f"{len(self.deferred):,} chain(s) in {deferred_tasks:,} task(s); "
+                "the next launch or reconcile submits them"
+            )
         if not dry_run:
             ledger.save()
             if verbose:
                 print(f"Ledger: {ledger.path}")
         return ledger
+
+    def _queue_room(self, max_queued: int | None, queued: int | None) -> float:
+        """Tasks a launch may still add under ``max_queued``; unbounded without one."""
+        if max_queued is None:
+            return math.inf
+        if queued is None:
+            queued = queued_tasks() if self.submitter.executor == "slurm" else 0
+        return max_queued - queued
 
     def _live_jobs(self, records: dict[str, dict[str, Any]]) -> set[str]:
         """Segment job ids SLURM still holds, from one bulk query."""
@@ -357,11 +395,13 @@ class Campaign:
         ledger: Ledger,
         dry_run: bool,
         verbose: bool,
-    ) -> None:
+        room: float = math.inf,
+    ) -> list[list[tuple[Chain, int, float]]]:
         """Submit chains shorter than the pack budget as packs, one task each.
 
         Packs are sorted by length and cut into arrays of ``max_array_tasks``,
         each asking for its longest pack, so similar packs share a request.
+        At most ``room`` packs are submitted, longest first; the rest are returned.
         """
         policy = self.policy
         sized = [
@@ -377,9 +417,12 @@ class Campaign:
         packs = pack(sized, policy.pack_budget(rules))
         packs.sort(key=lambda p: -sum(hours_of[c.chain_id] for c, _, _ in p))
         attempts = segments or policy.max_segments
-        size = policy.max_array_tasks
-        for start in range(0, len(packs), size):
+        start = 0
+        while start < len(packs) and room >= 1:
+            size = int(min(policy.max_array_tasks, len(packs) - start, room))
             chunk = packs[start : start + size]
+            start += size
+            room -= size
             longest = max(sum(hours_of[c.chain_id] for c, _, _ in p) for p in chunk)
             hours = min(max(policy.min_hours, longest), policy.max_hours(rules))
             if verbose or dry_run:
@@ -392,6 +435,7 @@ class Campaign:
             if dry_run:
                 continue
             self._submit_packs(chunk, hours, attempts, rules, ledger, verbose)
+        return packs[start:]
 
     def _submit_packs(
         self,
@@ -713,12 +757,16 @@ class Campaign:
         force: bool = False,
         segments: int | None = None,
         verbose: bool = True,
+        max_queued: int | None = None,
+        queued: int | None = None,
     ) -> list[ChainStatus]:
         """Resubmit chains that neither ``CPU_MAX`` nor a requeue carried home.
 
         Covers a chain that was cancelled, lost its node, or ran out of requeue
         budget. ``suspect`` chains, short and holding no bins at all, are only
         resubmitted with ``force``: they are more likely crashing than slow.
+        ``max_queued`` and ``queued`` cap the submission as in :meth:`launch`,
+        which this tops up; :attr:`deferred` lists what still waits.
         """
         ledger = Ledger.load(self.ledger_path)
         # status() absorbs the worker records and saves the ledger itself.
@@ -727,6 +775,7 @@ class Campaign:
         wanted = {"resumable", "unstarted"} | ({"suspect"} if force else set())
         needy = {s.chain_id for s in statuses if s.verdict in wanted}
         suspects = [s for s in statuses if s.verdict == "suspect"]
+        self.deferred = []
 
         if verbose:
             counts: dict[str, int] = {}
@@ -748,7 +797,10 @@ class Campaign:
             segments=segments,
             verbose=verbose,
             known_bins={s.chain_id: s.bins for s in statuses},
+            max_queued=max_queued,
+            queued=queued,
         )
+        self.deferred = subset.deferred
         return statuses
 
     # --- housekeeping -------------------------------------------------------

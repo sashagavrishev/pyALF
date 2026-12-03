@@ -12,7 +12,9 @@ them in a :class:`Campaign` with a configured ``ClusterSubmitter``, and calls
 ``SegmentPolicy.pack_hours`` set, chains expected to finish within it are packed
 instead (:mod:`~py_alf.campaign.packing`): each task runs a few in turn
 (:func:`~py_alf.campaign.worker.run_pack`), every chain keeping its own
-directory, ledger record and segment records. Three layers then carry each chain
+directory, ledger record and segment records. ``launch(max_queued=...)`` keeps
+the user's queued tasks under a cluster's submit limit, leaving the rest to the
+next launch or reconcile (``Campaign.deferred``). Three layers then carry each chain
 to its target:
 
 1. ``CPU_MAX`` (:mod:`~py_alf.campaign.policy`): ALF stops at a bin boundary

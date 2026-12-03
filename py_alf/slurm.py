@@ -298,3 +298,38 @@ def queued_arrays() -> set[str]:
         timeout=60,
     )
     return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def task_count(job_id: str) -> int:
+    """Tasks behind one ``squeue`` job id: 1, or a pending array's elements.
+
+    ``123_[0-2999]``, ``123_[0-9,12,20-28:2%128]``; anything unparsed counts 1.
+    """
+    _, bracket, spec = job_id.partition("_[")
+    if not bracket:
+        return 1
+    count = 0
+    for part in spec.rstrip("]").split("%")[0].split(","):
+        span, _, step = part.partition(":")
+        first, _, last = span.partition("-")
+        try:
+            count += (int(last or first) - int(first)) // int(step or 1) + 1
+        except ValueError:
+            count += 1
+    return count
+
+
+def queued_tasks() -> int:
+    """How many tasks (array elements) of this user's SLURM still holds.
+
+    Raises if ``squeue`` fails, so an unanswered query is never read as an
+    empty queue.
+    """
+    result = subprocess.run(
+        ["squeue", "-h", "-r", "-u", getpass.getuser(), "-o", "%i"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return sum(task_count(line.strip()) for line in result.stdout.split())

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from py_alf import slurm
 from py_alf.slurm import _sanitise_nodelist, is_timeout, job_log, queued_arrays
 
 
@@ -237,3 +238,38 @@ def test_queued_arrays_raises_when_squeue_fails():
         pytest.raises(subprocess.CalledProcessError),
     ):
         queued_arrays()
+
+
+# --- queued_tasks: array elements, not arrays --------------------------------
+
+
+@pytest.mark.parametrize(
+    ("job_id", "count"),
+    [
+        ("123", 1),
+        ("123_4", 1),
+        ("123_[0-2999]", 3000),
+        ("123_[0-2999%128]", 3000),
+        ("123_[7]", 1),
+        ("123_[0-9,12,20-28:2%4]", 16),
+        ("123_[oddity]", 1),
+    ],
+)
+def test_task_count_reads_pending_array_ranges(job_id, count):
+    assert slurm.task_count(job_id) == count
+
+
+def test_queued_tasks_sums_running_elements_and_pending_ranges():
+    done = MagicMock(stdout="77\n123_4\n123_5\n123_[6-2999%128]\n\n")
+    with patch("py_alf.slurm.subprocess.run", return_value=done) as run:
+        assert slurm.queued_tasks() == 1 + 2 + 2994
+    assert "-r" in run.call_args.args[0]
+
+
+def test_queued_tasks_raises_when_squeue_fails():
+    failure = subprocess.CalledProcessError(1, "squeue")
+    with (
+        patch("py_alf.slurm.subprocess.run", side_effect=failure),
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        slurm.queued_tasks()
