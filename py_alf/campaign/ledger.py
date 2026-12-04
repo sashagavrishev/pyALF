@@ -5,8 +5,9 @@ Monte-Carlo seed, ``sim_dir``, grid coordinates (``point``) and job history,
 which is what lets a later process -- ``reconcile``, an analysis script --
 pick up a run it did not submit.
 
-Writes are driver-side and atomic (temp file + ``os.replace``): a crashed or
-concurrently-running driver can never leave a half-written index. Workers never
+Writes are driver-side and atomic (a per-process temp file + ``os.replace``): a
+crashed or concurrently-running driver can never leave a half-written index, and
+two writers never share a temp file. Workers never
 touch this file. Each writes its own segment record under its own ``sim_dir``
 instead (:data:`SEGMENT_SUBDIR`), so hundreds of concurrent array tasks never
 contend, and :meth:`Ledger.absorb_segment_records` folds them in afterwards.
@@ -41,6 +42,11 @@ def ledger_path(data_dir: str | Path, name: str) -> Path:
     stays with the data it produced when either is moved.
     """
     return Path(data_dir) / "campaigns" / f"{name}.json"
+
+
+def temp_path(path: Path) -> Path:
+    """The writing process's own temp file beside ``path``: ``<name>.<pid>.tmp``."""
+    return path.with_name(f"{path.name}.{os.getpid()}.tmp")
 
 
 class Ledger:
@@ -183,12 +189,15 @@ class Ledger:
         return sum(map_io(_absorb_one, records))
 
     def save(self) -> Path:
-        """Atomically write the ledger."""
+        """Atomically write the ledger, as compact JSON: it holds every chain."""
         self.data["updated"] = datetime.now().isoformat(timespec="seconds")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.data, indent=2, default=str))
-        os.replace(tmp, self.path)
+        tmp = temp_path(self.path)
+        try:
+            tmp.write_text(json.dumps(self.data, separators=(",", ":"), default=str))
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
         return self.path
 
     # --- lookup -------------------------------------------------------------

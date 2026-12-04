@@ -36,7 +36,7 @@ class SegmentPolicy:
     pack_hours: float = 0.0
     # Charged per packed chain for prep, ALF start-up and opening data.h5.
     pack_overhead_hours: float = 1 / 60
-    # Tasks per SLURM array, below the cluster's MaxArraySize.
+    # Tasks per SLURM array, below the cluster's MaxArraySize; the caller's to set.
     max_array_tasks: int = 1000
 
     def pack_budget(self, partition_rules: dict) -> float:

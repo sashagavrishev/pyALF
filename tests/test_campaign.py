@@ -147,6 +147,62 @@ def test_ledger_save_is_atomic(tmp_path):
     json.loads((tmp_path / "c.json").read_text())
 
 
+def test_ledger_is_saved_compact_and_reads_back(tmp_path):
+    """One line, no padding: the ledger holds every chain of the campaign."""
+    led = _ledger(tmp_path)
+    led.data["chains"]["abc"] = {"sim_dir": "/d", "point": {"x": 1}, "segments": []}
+    led.save()
+    text = (tmp_path / "c.json").read_text()
+    assert "\n" not in text and ": " not in text and ", " not in text
+    assert Ledger.load(tmp_path / "c.json").chains == led.chains
+
+
+def test_two_writers_never_share_a_temp_file(tmp_path, monkeypatch):
+    """A second writer saving mid-write leaves the first one's temp file alone."""
+    import os
+
+    first, second = _ledger(tmp_path), _ledger(tmp_path)
+    first.data["chains"]["a"] = {"sim_dir": "/a"}
+    second.data["chains"]["b"] = {"sim_dir": "/b"}
+    real_replace, temps = os.replace, []
+
+    def replace_after_the_other(tmp, path):
+        temps.append(Path(tmp))
+        if len(temps) == 1:
+            # The first writer has written its temp file but not renamed it yet.
+            monkeypatch.setattr(os, "getpid", lambda: 222)
+            second.save()
+            assert set(json.loads(Path(tmp).read_text())["chains"]) == {"a"}
+        real_replace(tmp, path)
+
+    monkeypatch.setattr(os, "getpid", lambda: 111)
+    monkeypatch.setattr(os, "replace", replace_after_the_other)
+    first.save()
+
+    assert [t.name for t in temps] == ["c.json.111.tmp", "c.json.222.tmp"]
+    # The last rename wins whole; neither file was half of each.
+    assert set(Ledger.load(tmp_path / "c.json").chains) == {"a"}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_a_failed_save_leaves_no_temp_file_and_the_old_ledger(tmp_path, monkeypatch):
+    import os
+
+    led = _ledger(tmp_path)
+    led.save()
+    before = (tmp_path / "c.json").read_text()
+
+    def refuse(tmp, path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    led.data["chains"]["a"] = {"sim_dir": "/a"}
+    with pytest.raises(OSError):
+        led.save()
+    assert (tmp_path / "c.json").read_text() == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 def test_loading_a_missing_ledger_is_a_clean_error(tmp_path):
     with pytest.raises(SystemExit):
         Ledger.load(tmp_path / "absent.json")
@@ -1248,6 +1304,121 @@ def test_packs_are_cut_into_arrays_of_bounded_size(tmp_path):
     camp, sub = _pack_launch(tmp_path, specs, pack_hours=0.15, max_array_tasks=2)
     camp.launch(verbose=False)
     assert [len(c["packs"]) for c in sub.calls] == [2, 2, 1]
+
+
+def _pack_sizes(sub):
+    return [len(c["packs"]) for c in sub.calls if "packs" in c]
+
+
+def _pack_names(call):
+    return [Path(p[0].sim_dir).name for p in call["packs"]]
+
+
+def _single_packs(tmp_path, n, **kwargs):
+    """``n`` chains too long to share a pack; c0 is the longest."""
+    specs = {f"c{i}": (90 + i, "k") for i in range(n)}
+    return _pack_launch(tmp_path, specs, pack_hours=1.1, max_array_tasks=2, **kwargs)
+
+
+def test_the_queue_cap_holds_across_arrays_longest_packs_first(tmp_path):
+    """5 one-chain packs, 2 per array, 1 task already queued under a cap of 4."""
+    camp, sub = _single_packs(tmp_path, 5)
+    camp.launch(verbose=False, max_queued=4, queued=1)
+
+    assert _pack_sizes(sub) == [2, 1]
+    assert [_pack_names(c) for c in sub.calls] == [["c0", "c1"], ["c2"]]
+    assert camp.deferred == ["c3", "c4"]
+    ledger = Ledger.load(tmp_path / "c.json")
+    # Deferred chains are recorded, with no segment: unstarted to a reconcile.
+    segments = [len(ledger.chains[f"c{i}"]["segments"]) for i in range(5)]
+    assert segments == [1, 1, 1, 0, 0]
+
+
+def test_a_full_queue_defers_everything_without_error(tmp_path, capsys):
+    camp, sub = _pack_launch(tmp_path, {"s1": (99, "a"), "long": (50, "a")})
+    camp.launch(max_queued=10, queued=10)
+    assert sub.calls == []
+    assert sorted(camp.deferred) == ["long", "s1"]
+    assert "Deferred by the queue cap of 10 tasks: 2 chain(s) in 2 task(s)" in (
+        capsys.readouterr().out
+    )
+
+
+def test_a_whole_array_waits_while_a_smaller_one_fits(tmp_path):
+    """An array_key's array is submitted whole or not at all."""
+    specs = {"a1": (0, "a"), "a2": (0, "a"), "b1": (0, "b")}
+    camp, sub = _pack_launch(tmp_path, specs, pack_hours=0.0)
+    camp.launch(verbose=False, max_queued=1, queued=0)
+    assert [[Path(s.sim_dir).name for s in c["sims"]] for c in sub.calls] == [["b1"]]
+    assert camp.deferred == ["a1", "a2"]
+
+
+def test_the_next_launch_tops_up_once_tasks_have_finished(tmp_path):
+    camp, sub = _single_packs(tmp_path, 5)
+    sub.executor = "slurm"
+    camp.launch(verbose=False, max_queued=3, queued=0)
+    assert _pack_sizes(sub) == [2, 1] and camp.deferred == ["c3", "c4"]
+    first = ("1001_0", "1001_1", "1002_0")
+
+    # Still full: nothing more is submitted, and nothing is submitted twice.
+    running = {job: {"status": "RUNNING"} for job in first}
+    with patch("py_alf.campaign.campaign.job_states", return_value=running):
+        camp.launch(verbose=False, max_queued=3, queued=3)
+    assert _pack_sizes(sub) == [2, 1] and camp.deferred == ["c3", "c4"]
+
+    # The first three finished: the rest go, and only they.
+    for name in ("c0", "c1", "c2"):
+        _chain(tmp_path, name, 100)
+    finished = {job: {"status": "COMPLETED"} for job in first}
+    with patch("py_alf.campaign.campaign.job_states", return_value=finished):
+        camp.launch(verbose=False, max_queued=3, queued=0)
+    assert [_pack_names(c) for c in sub.calls[2:]] == [["c3", "c4"]]
+    assert camp.deferred == []
+
+
+def test_reconcile_tops_up_under_the_cap_and_reports_what_waits(tmp_path):
+    camp, sub = _single_packs(tmp_path, 4)
+    camp.launch(verbose=False, max_queued=1, queued=0)
+    assert camp.deferred == ["c1", "c2", "c3"]
+    _chain(tmp_path, "c0", 100)
+
+    camp.reconcile(verbose=False, max_queued=2, queued=0)
+    assert [_pack_names(c) for c in sub.calls[1:]] == [["c1", "c2"]]
+    assert camp.deferred == ["c3"]
+
+
+def test_a_dry_run_shows_the_deferral_and_submits_nothing(tmp_path, capsys):
+    camp, sub = _single_packs(tmp_path, 5)
+    camp.launch(dry_run=True, verbose=False, max_queued=3, queued=0)
+    out = capsys.readouterr().out
+    assert sub.calls == []
+    assert out.count("[packs]") == 2
+    assert "3 chain(s) in 3 task(s)" not in out
+    assert "2 chain(s) in 2 task(s)" in out
+
+
+def test_without_a_cap_the_queue_is_never_counted(tmp_path):
+    camp, sub = _pack_launch(tmp_path, {"s1": (99, "a")})
+    with patch("py_alf.campaign.campaign.queued_tasks") as count:
+        camp.launch(verbose=False)
+    count.assert_not_called()
+    assert _pack_sizes(sub) == [1] and camp.deferred == []
+
+
+def test_the_cap_counts_the_queue_itself_when_not_told(tmp_path):
+    chains = [_chain(tmp_path, f"c{i}", 90 + i) for i in range(3)]
+    camp, sub = _launch_campaign(
+        tmp_path,
+        chains,
+        executor="slurm",
+        policy=SegmentPolicy(pack_hours=1.1, safety=1.0),
+    )
+    with (
+        patch("py_alf.campaign.campaign.queued_tasks", return_value=8),
+        patch("py_alf.campaign.campaign.job_states", return_value={}),
+    ):
+        camp.launch(verbose=False, max_queued=10)
+    assert _pack_sizes(sub) == [2] and camp.deferred == ["c2"]
 
 
 def test_packing_off_keeps_one_array_per_array_key(tmp_path):
