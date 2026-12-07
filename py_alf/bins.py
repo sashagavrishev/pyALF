@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import threading
 import time
@@ -52,12 +53,23 @@ def _process_pool_size() -> int:
     return min(8, max(2, budget))
 
 
+def _process_context():
+    """forkserver where available, else spawn: callers hold threads, and forking a
+    threaded process can deadlock the child."""
+    methods = multiprocessing.get_all_start_methods()
+    return multiprocessing.get_context(
+        "forkserver" if "forkserver" in methods else "spawn"
+    )
+
+
 def _get_process_pool() -> ProcessPoolExecutor:
     """The shared process pool for h5py reads, created on first use."""
     global _process_pool
     with _process_pool_lock:
         if _process_pool is None:
-            _process_pool = ProcessPoolExecutor(max_workers=_process_pool_size())
+            _process_pool = ProcessPoolExecutor(
+                max_workers=_process_pool_size(), mp_context=_process_context()
+            )
         return _process_pool
 
 
