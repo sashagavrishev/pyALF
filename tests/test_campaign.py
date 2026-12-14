@@ -1288,6 +1288,28 @@ def test_launch_packs_short_chains_and_keeps_long_ones_alone(tmp_path):
     assert seg["jobs_subdir"] == f"packs/{seg['job_id'].split('_')[0]}"
 
 
+def _run_order(tmp_path, pack_order):
+    """The chains of one pack, in the order it runs them."""
+    camp, sub = _pack_launch(
+        tmp_path, {"a": (97, "k"), "b": (95, "k"), "c": (99, "k"), "d": (98, "k")}
+    )
+    rank = {"a": 2, "b": 3, "c": 1, "d": 1}
+    for chain in camp.chains:
+        chain.sim.sim_dict = {"rank": rank[chain.chain_id]}
+    camp.pack_order = pack_order
+    camp.launch(verbose=False)
+    (call,) = sub.calls
+    (names,) = [[Path(s.sim_dir).name for s in p] for p in call["packs"]]
+    return names
+
+
+def test_a_pack_runs_its_chains_in_pack_order(tmp_path):
+    """Longest first without a key; by the key, ties by chain id, with one."""
+    assert _run_order(tmp_path / "plain", None) == ["b", "a", "d", "c"]
+    by_rank = _run_order(tmp_path / "ordered", lambda params: params["rank"])
+    assert by_rank == ["c", "d", "a", "b"]
+
+
 def test_a_pack_asks_for_its_chains_plus_their_overhead(tmp_path):
     camp, sub = _pack_launch(
         tmp_path, {"s1": (95, "a"), "s2": (90, "a")}, pack_overhead_hours=0.05

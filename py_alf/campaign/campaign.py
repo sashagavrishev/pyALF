@@ -89,6 +89,9 @@ class Campaign:
     # estimate for a chain that has not measured itself yet.
     counting_obs: str = DEFAULT_COUNTING_OBS
     cost_model: Callable[[dict], float] | None = None
+    # Sort key, from a chain's parameters, of the order a pack runs its chains
+    # in; None keeps the packer's order, longest first.
+    pack_order: Callable[[dict], Any] | None = None
     # Provenance labels recorded in the ledger; nothing is resolved from them.
     experiment: str = ""
     env_name: str = ""
@@ -402,6 +405,7 @@ class Campaign:
         Packs are sorted by length and cut into arrays of ``max_array_tasks``,
         each asking for its longest pack, so similar packs share a request.
         At most ``room`` packs are submitted, longest first; the rest are returned.
+        A pack runs its chains in ``pack_order``, if one is set.
         """
         policy = self.policy
         sized = [
@@ -415,6 +419,10 @@ class Campaign:
         ]
         hours_of = {key: hours for key, _, hours in sized}
         packs = pack(sized, policy.pack_budget(rules))
+        if self.pack_order is not None:
+            order = self.pack_order
+            for p in packs:
+                p.sort(key=lambda plan: (order(plan[0].sim.sim_dict), plan[0].chain_id))
         packs.sort(key=lambda p: -sum(hours_of[c.chain_id] for c, _, _ in p))
         attempts = segments or policy.max_segments
         start = 0
