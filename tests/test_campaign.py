@@ -820,6 +820,101 @@ def test_launch_refuses_when_slurm_does_not_answer(tmp_path):
     assert len(sub.calls) == 1
 
 
+def test_reconcile_refuses_when_slurm_does_not_answer(tmp_path):
+    """No resubmission, no RUNNING removed and no ledger write on an ERROR state."""
+    camp, sub, states = _reconcile_campaign(
+        tmp_path,
+        {"running": (30, "RUNNING"), "unstarted": (0, None)},
+        executor="slurm",
+    )
+    (tmp_path / "running" / "RUNNING").write_text("ALF is running")
+    before = (tmp_path / "c.json").read_bytes()
+    with (
+        patch(
+            "py_alf.campaign.campaign.job_states",
+            return_value={j: {"status": "ERROR"} for j in states},
+        ),
+        pytest.raises(RuntimeError, match="did not answer"),
+    ):
+        camp.reconcile(verbose=False)
+
+    assert sub.calls == []
+    assert (tmp_path / "running" / "RUNNING").exists()
+    assert (tmp_path / "c.json").read_bytes() == before
+
+
+def test_status_flags_chains_slurm_did_not_answer_for(tmp_path):
+    """Read-only status still answers; strict status refuses instead."""
+    led = _ledger(tmp_path)
+    for name, job in (("a", "1_0"), ("b", "1_1")):
+        led.data["chains"][name] = _chain_on_disk(tmp_path, name, 10, job)
+    led.save()
+    camp = _campaign(tmp_path)
+    camp.submitter.executor = "slurm"
+    states = {"1_0": {"status": "ERROR"}, "1_1": {"status": "FAILED"}}
+
+    with patch("py_alf.campaign.campaign.job_states", return_value=states):
+        got = {s.chain_id: s for s in camp.status(persist=False)}
+        assert not got["a"].scheduler_answered
+        assert got["b"].scheduler_answered
+        with pytest.raises(RuntimeError, match="did not answer"):
+            camp.status(persist=False, strict=True)
+        camp.submitter.executor = "local"
+        assert all(s.scheduler_answered for s in camp.status(strict=True))
+
+
+def _unrecorded_array_campaign(tmp_path):
+    """A launched campaign whose job folders hold array 1001 and an unrecorded 555."""
+    camp, sub = _launch_campaign(
+        tmp_path,
+        [_chain(tmp_path, "a", 0)],
+        executor="slurm",
+        jobs_dir=tmp_path / "jobs",
+    )
+    with patch("py_alf.campaign.campaign.queued_arrays", return_value=set()):
+        camp.launch(verbose=False)
+    (tmp_path / "jobs" / "k" / "1001").mkdir(parents=True)
+    (tmp_path / "jobs" / "k" / "555").mkdir()
+    return camp, sub
+
+
+def test_launch_refuses_a_queued_array_the_ledger_never_recorded(tmp_path):
+    """Its chains could be running with no jobid.txt; resubmitting would double them."""
+    camp, sub = _unrecorded_array_campaign(tmp_path)
+    states = {"1001_0": {"status": "FAILED"}}
+    with (
+        patch("py_alf.campaign.campaign.queued_arrays", return_value={"555", "1001"}),
+        patch("py_alf.campaign.campaign.job_states", return_value=states),
+        pytest.raises(RuntimeError, match="555.*interrupted launch"),
+    ):
+        camp.launch(verbose=False)
+    assert len(sub.calls) == 1
+
+
+def test_launch_ignores_unrecorded_arrays_slurm_no_longer_holds(tmp_path):
+    camp, sub = _unrecorded_array_campaign(tmp_path)
+    states = {"1001_0": {"status": "FAILED"}}
+    with (
+        patch("py_alf.campaign.campaign.queued_arrays", return_value={"1001", "999"}),
+        patch("py_alf.campaign.campaign.job_states", return_value=states),
+    ):
+        camp.launch(verbose=False)
+    assert len(sub.calls) == 2
+
+
+def test_a_dry_run_launch_skips_the_array_check_without_squeue(tmp_path):
+    camp, sub = _unrecorded_array_campaign(tmp_path)
+    failure = FileNotFoundError("squeue")
+    with (
+        patch("py_alf.campaign.campaign.queued_arrays", side_effect=failure),
+        patch("py_alf.campaign.campaign.job_states", return_value={}),
+    ):
+        camp.launch(dry_run=True, verbose=False)
+        with pytest.raises(RuntimeError, match="squeue failed"):
+            camp.launch(verbose=False)
+    assert len(sub.calls) == 1
+
+
 def test_launch_records_each_array_before_submitting_the_next(tmp_path):
     """A failure on a later array must leave the earlier ones in the ledger."""
     chains = [

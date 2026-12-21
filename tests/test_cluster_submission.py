@@ -218,6 +218,28 @@ def test_submit_skips_pending_job(tmp_path):
     assert jobs == []
 
 
+def test_submit_refuses_when_slurm_does_not_answer(tmp_path):
+    """An unanswered job may be live: nothing is submitted, RUNNING stays."""
+    sim = _make_mock_sim(tmp_path / "sim0")
+    (tmp_path / "sim0" / "jobid.txt").write_text("7")
+    (tmp_path / "sim0" / "RUNNING").write_text("ALF is running")
+
+    with (
+        patch(
+            "py_alf.cluster_submission.job_states",
+            return_value={"7": {"status": "ERROR"}},
+        ),
+        _patch_submitit(MagicMock(job_id="8")) as mock_executor,
+        pytest.raises(RuntimeError, match="did not answer"),
+    ):
+        ClusterSubmitter(
+            submit_dir=tmp_path / "logs", slurm_mem="2G", partition_rules=_RULES
+        ).submit(sim, stale_running="remove")
+
+    mock_executor.return_value.submit.assert_not_called()
+    assert (tmp_path / "sim0" / "RUNNING").exists()
+
+
 def test_submit_queries_slurm_once_for_many_sims(tmp_path):
     """The active check is one bulk query, not one sacct call per sim."""
     sims = []

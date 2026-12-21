@@ -162,6 +162,60 @@ def test_terminal_cache_still_queries_unfinished_jobs():
     assert result["99201"]["status"] == "RUNNING"
 
 
+def _results(*answers):
+    """``subprocess.run`` answering each call in turn with ``(returncode, stdout)``."""
+    return patch(
+        "py_alf.slurm.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=rc, stdout=out, stderr="error") for rc, out in answers
+        ],
+    )
+
+
+def test_a_failed_squeue_falls_back_to_sacct():
+    """squeue exits non-zero for ids the controller forgot; sacct answers."""
+    from py_alf.slurm import job_states
+
+    sacct = "99300_0 COMPLETED 01:00:00 node01\n99300_1 RUNNING 00:10:00 node02\n"
+    with _results((1, ""), (0, sacct)) as run:
+        result = job_states(["99300_0", "99300_1"])
+
+    assert run.call_args_list[1][0][0][0] == "sacct"
+    assert result["99300_0"]["status"] == "COMPLETED"
+    assert result["99300_1"]["status"] == "RUNNING"
+
+
+def test_failed_squeue_and_sacct_leave_the_state_unknown_and_uncached():
+    """Neither answered, so the job may be live: ERROR, and asked again next time."""
+    from py_alf.slurm import job_states
+
+    with _results((1, ""), (1, "")):
+        result = job_states(["99400"])
+    assert result["99400"]["status"] == "ERROR"
+
+    with _results((1, ""), (0, "99400 COMPLETED 01:00:00 node01\n")) as run:
+        assert job_states(["99400"])["99400"]["status"] == "COMPLETED"
+    assert run.call_count == 2
+
+
+def test_a_failed_sacct_after_squeue_marks_only_the_jobs_it_was_asked_for():
+    from py_alf.slurm import job_states
+
+    with _results((0, "99500 99500 RUNNING 00:10:00 node01\n"), (1, "")):
+        result = job_states(["99500", "99501"])
+
+    assert result["99500"]["status"] == "RUNNING"
+    assert result["99501"]["status"] == "ERROR"
+
+
+def test_a_job_sacct_does_not_list_is_unknown():
+    """An answer without the job (aged out of accounting) is no error."""
+    from py_alf.slurm import job_states
+
+    with _results((0, ""), (0, "")):
+        assert job_states(["99600"])["99600"]["status"] == "UNKNOWN"
+
+
 # --- is_timeout ---
 
 

@@ -178,7 +178,11 @@ class ClusterSubmitter:
 
     @staticmethod
     def _active_jobs(sims: list[Simulation]) -> dict[str, str]:
-        """``sim_dir -> job id`` for each sim whose recorded job is still active."""
+        """``sim_dir -> job id`` for each sim whose recorded job is still active.
+
+        Raises ``RuntimeError`` if SLURM gave no answer for one of those jobs,
+        which could then be live.
+        """
         jobids = {}
         for s in sims:
             jobid_file = Path(s.sim_dir) / "jobid.txt"
@@ -187,6 +191,10 @@ class ClusterSubmitter:
         if not jobids:
             return {}
         states = job_states(list(jobids.values()))
+        if any((states.get(j) or {}).get("status") == "ERROR" for j in jobids.values()):
+            raise RuntimeError(
+                "SLURM did not answer, so it is unknown which jobs are live"
+            )
         return {
             sim_dir: jid
             for sim_dir, jid in jobids.items()

@@ -79,6 +79,11 @@ def _job_states_sacct(
             text=True,
             timeout=30,
         )
+        # A failed sacct leaves every asked state unknown, never "not found".
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"exit {result.returncode}: {result.stderr.strip()[:200]}"
+            )
         for line in result.stdout.strip().splitlines():
             parts = line.split()
             if len(parts) >= 2:
@@ -105,8 +110,11 @@ def _job_states_sacct(
 def job_states(jobids: list[str]) -> dict[str, dict[str, str | None]]:
     """``jobid -> {'status', 'runtime', 'nodelist'}`` for many jobs at once.
 
-    Asks ``squeue`` first and ``sacct`` for jobs that have left the queue.
-    ``nodelist`` is None unless the job is running.
+    Asks ``squeue`` first and ``sacct`` for jobs that have left the queue, or
+    for every job if ``squeue`` fails. ``nodelist`` is None unless the job is
+    running. ``status`` is ``"ERROR"`` for a job no query could answer for, so
+    whether it is live is unknown; ``"UNKNOWN"`` for one ``sacct`` answered
+    without (for instance, aged out of accounting).
     """
     if not jobids:
         return {}
@@ -143,7 +151,14 @@ def job_states(jobids: list[str]) -> dict[str, dict[str, str | None]]:
             text=True,
             timeout=30,
         )
-        squeue_failed = False
+        # squeue exits non-zero once the controller has forgotten an id ("Invalid
+        # job id specified"), or when it fails; sacct answers for all ids then.
+        squeue_failed = result.returncode != 0
+        if squeue_failed:
+            logger.warning(
+                f"squeue exited {result.returncode}; falling back to sacct: "
+                f"{result.stderr.strip()[:200]}"
+            )
     except subprocess.TimeoutExpired:
         logger.warning(
             "squeue command timed out. Falling back to sacct for job status."
@@ -193,9 +208,9 @@ def job_states(jobids: list[str]) -> dict[str, dict[str, str | None]]:
                 )
             for jid in completing_ids:
                 entry = sacct_statuses.get(jid, {})
-                if entry.get("status") not in (None, "UNKNOWN"):
+                if entry.get("status") not in (None, "UNKNOWN", "ERROR"):
                     status_map[jid] = entry
-                # else: sacct hasn't caught up yet — keep COMPLETING
+                # else: sacct hasn't caught up yet or failed — keep COMPLETING
     else:
         # squeue failed, use sacct bulk for all jobids
         sacct_statuses = _job_states_sacct(jobids)
