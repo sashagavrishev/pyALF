@@ -63,6 +63,9 @@ class ChainStatus:
     last_state: str | None
     timed_out: bool
     verdict: str  # done | active | resumable | suspect | unstarted
+    # False when SLURM gave no answer for one of the chain's segments: it may be
+    # live whatever ``active_job`` and ``verdict`` say.
+    scheduler_answered: bool = True
 
     @property
     def complete(self) -> bool:
@@ -218,6 +221,9 @@ class Campaign:
         while ``queued`` (default: counted from ``squeue``) plus the new tasks
         stays within it. The rest are recorded unsubmitted and listed in
         :attr:`deferred`; the next launch or :meth:`reconcile` submits them.
+
+        Raises ``RuntimeError`` if SLURM does not answer for a chain's jobs, or
+        holds an array under ``jobs_dir`` that the ledger never recorded.
         """
         if not self.chains:
             raise SystemExit("Campaign has no chains; check the parameter grid.")
@@ -230,6 +236,7 @@ class Campaign:
             experiment=self.experiment,
             env_name=self.env_name,
         )
+        self._refuse_unrecorded_arrays(ledger, dry_run)
         ledger.upsert_chains(self.chains)
         room = self._queue_room(max_queued, queued)
         self.deferred = []
@@ -328,6 +335,37 @@ class Campaign:
         if queued is None:
             queued = queued_tasks() if self.submitter.executor == "slurm" else 0
         return max_queued - queued
+
+    def _refuse_unrecorded_arrays(self, ledger: Ledger, dry_run: bool) -> None:
+        """Raise if SLURM holds an array with a job folder that no segment names.
+
+        submitit creates an array's folder as soon as ``sbatch`` returns, before
+        ``jobid.txt`` or the ledger record, so such an array was submitted by an
+        interrupted launch, and its chains cannot be told apart from idle ones.
+        A dry run that cannot reach squeue skips the check.
+        """
+        if self.jobs_dir is None or self.submitter.executor != "slurm":
+            return
+        recorded = {
+            j.split("_")[0]
+            for record in ledger.chains.values()
+            for j in _segment_jobs(record)
+        }
+        folders = {folder.name for folder in self._array_folders()} - recorded
+        if not folders:
+            return
+        try:
+            queued = self._queued_arrays()
+        except RuntimeError:
+            if dry_run:
+                return
+            raise
+        if unrecorded := sorted(folders & queued):
+            raise RuntimeError(
+                f"array(s) {', '.join(unrecorded)} under {self.jobs_dir} are queued "
+                "but not in the ledger: an interrupted launch submitted them. Let "
+                "them end or cancel them before launching again."
+            )
 
     def _live_jobs(self, records: dict[str, dict[str, Any]]) -> set[str]:
         """Segment job ids SLURM still holds, from one bulk query."""
@@ -674,6 +712,7 @@ class Campaign:
         deep: bool = False,
         persist: bool = True,
         on_progress: ProgressFn | None = None,
+        strict: bool = False,
     ) -> list[ChainStatus]:
         """Per-chain progress and a verdict, judged by bins rather than job state.
 
@@ -681,6 +720,11 @@ class Campaign:
         counts. ``persist`` writes the counts back to the ledger.
         ``on_progress(n, phase)`` reports each chain exactly once, as it is
         settled.
+
+        A chain whose job states SLURM did not answer for has
+        ``scheduler_answered`` False and may be live under any verdict.
+        ``strict`` raises ``RuntimeError`` instead, before anything is saved, for
+        a caller about to act on which chains are idle.
         """
         ledger = ledger or Ledger.load(self.ledger_path)
         if on_progress is not None:
@@ -697,6 +741,16 @@ class Campaign:
         if on_progress is not None and all_jobs:
             on_progress(0, "slurm")
         states = job_states(all_jobs) if all_jobs else {}
+        unanswered = (
+            {j for j in all_jobs if _unanswered(j, states)}
+            if self.submitter.executor == "slurm"
+            else set()
+        )
+        if strict and unanswered:
+            raise RuntimeError(
+                f"SLURM did not answer for {len(unanswered)} job(s), so it is "
+                "unknown which chains are live"
+            )
         bins_by_id = self._resolve_bins(
             ledger, states, deep=deep, on_progress=on_progress
         )
@@ -751,6 +805,7 @@ class Campaign:
                 last_state=last_state,
                 timed_out=timed_out,
                 verdict=verdict,
+                scheduler_answered=not unanswered.intersection(_segment_jobs(record)),
             )
 
         # What is left per chain is at most one submitit log read, an
@@ -777,8 +832,9 @@ class Campaign:
         which this tops up; :attr:`deferred` lists what still waits.
         """
         ledger = Ledger.load(self.ledger_path)
-        # status() absorbs the worker records and saves the ledger itself.
-        statuses = self.status(ledger)
+        # status() absorbs the worker records and saves the ledger itself; strict,
+        # as a chain SLURM did not answer for could be live.
+        statuses = self.status(ledger, strict=True)
 
         wanted = {"resumable", "unstarted"} | ({"suspect"} if force else set())
         needy = {s.chain_id for s in statuses if s.verdict in wanted}
@@ -895,6 +951,11 @@ class Campaign:
 def _segment_jobs(record: dict[str, Any]) -> list[str]:
     """Job ids of a chain's segments, oldest first."""
     return [s["job_id"] for s in record.get("segments", []) if s.get("job_id")]
+
+
+def _unanswered(job_id: str, states: dict[str, dict]) -> bool:
+    """True if SLURM gave no answer for *job_id*, which could then be live."""
+    return (states.get(job_id) or {}).get("status") == "ERROR"
 
 
 def _all_cancelled(segments: list[dict[str, Any]], states: dict[str, dict]) -> bool:
